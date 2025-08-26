@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 import time
+import re
 
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -36,6 +37,7 @@ for file in [
         sys.exit(1)
 
 import gradio as gr
+import pandas as pd
 
 from indextts.infer import IndexTTS
 from tools.i18n.i18n import I18nAuto
@@ -58,11 +60,48 @@ with open("tests/cases.jsonl", "r", encoding="utf-8") as f:
         example_cases.append([os.path.join("tests", example.get("prompt_audio", "sample_prompt.wav")),
                               example.get("text"), ["普通推理", "批次推理"][example.get("infer_mode", 0)]])
 
-def gen_single(prompt, text, infer_mode, max_text_tokens_per_sentence=120, sentences_bucket_max_size=4,
+def parse_text_with_speakers(text):
+    """解析文本中的角色标识，返回角色和对应的文本片段"""
+    # 匹配 (A)、(B) 等角色标识
+    pattern = r'\(([A-Z])\)：(.+?)(?=\([A-Z]\)：|$)'
+    matches = re.findall(pattern, text, re.DOTALL)
+    
+    if not matches:
+        # 如果没有角色标识，返回默认角色A
+        return [("A", text.strip())]
+    
+    result = []
+    for speaker, content in matches:
+        result.append((speaker, content.strip()))
+    
+    return result
+
+def gen_single(prompt_audio_a, prompt_audio_b, prompt_audio_c, prompt_audio_d, text, infer_mode, max_text_tokens_per_sentence=120, sentences_bucket_max_size=4,
                 *args, progress=gr.Progress()):
     output_path = None
     if not output_path:
         output_path = os.path.join("outputs", f"spk_{int(time.time())}.wav")
+    
+    # 解析文本中的角色标识
+    speaker_segments = parse_text_with_speakers(text)
+    
+    # 创建角色到音频文件的映射
+    speaker_audio_map = {
+        "A": prompt_audio_a,
+        "B": prompt_audio_b, 
+        "C": prompt_audio_c,
+        "D": prompt_audio_d
+    }
+    
+    # 检查是否有有效的参考音频
+    valid_speakers = []
+    for speaker, _ in speaker_segments:
+        if speaker in speaker_audio_map and speaker_audio_map[speaker] is not None:
+            valid_speakers.append(speaker)
+    
+    if not valid_speakers:
+        return gr.update(value=None, visible=True)
+    
     # set gradio progress
     tts.gr_progress = progress
     do_sample, top_p, top_k, temperature, \
@@ -76,16 +115,15 @@ def gen_single(prompt, text, infer_mode, max_text_tokens_per_sentence=120, sente
         "num_beams": num_beams,
         "repetition_penalty": float(repetition_penalty),
         "max_mel_tokens": int(max_mel_tokens),
-        # "typical_sampling": bool(typical_sampling),
-        # "typical_mass": float(typical_mass),
     }
+    
     if infer_mode == "普通推理":
-        output = tts.infer(prompt, text, output_path, verbose=cmd_args.verbose,
+        output = tts.infer_multi_speaker(speaker_segments, speaker_audio_map, output_path, verbose=cmd_args.verbose,
                            max_text_tokens_per_sentence=int(max_text_tokens_per_sentence),
                            **kwargs)
     else:
         # 批次推理
-        output = tts.infer_fast(prompt, text, output_path, verbose=cmd_args.verbose,
+        output = tts.infer_fast_multi_speaker(speaker_segments, speaker_audio_map, output_path, verbose=cmd_args.verbose,
             max_text_tokens_per_sentence=int(max_text_tokens_per_sentence),
             sentences_bucket_max_size=(sentences_bucket_max_size),
             **kwargs)
@@ -94,6 +132,30 @@ def gen_single(prompt, text, infer_mode, max_text_tokens_per_sentence=120, sente
 def update_prompt_audio():
     update_button = gr.update(interactive=True)
     return update_button
+
+def on_input_text_change(text, max_tokens_per_sentence):
+    if text and len(text) > 0:
+        # 解析角色标识
+        speaker_segments = parse_text_with_speakers(text)
+        
+        data = []
+        for i, (speaker, content) in enumerate(speaker_segments):
+            text_tokens_list = tts.tokenizer.tokenize(content)
+            sentences = tts.tokenizer.split_sentences(text_tokens_list, max_tokens_per_sentence=int(max_tokens_per_sentence))
+            
+            for j, sentence in enumerate(sentences):
+                sentence_str = ''.join(sentence)
+                tokens_count = len(sentence)
+                data.append([f"{speaker}-{j+1}", f"[{speaker}] {sentence_str}", tokens_count])
+        
+        return {
+            sentences_preview: gr.update(value=data, visible=True, type="array"),
+        }
+    else:
+        df = pd.DataFrame([], columns=["序号", "分句内容", "Token数"])
+        return {
+            sentences_preview: gr.update(value=df)
+        }
 
 with gr.Blocks(title="IndexTTS Demo") as demo:
     mutex = threading.Lock()
@@ -104,20 +166,28 @@ with gr.Blocks(title="IndexTTS Demo") as demo:
 <a href='https://arxiv.org/abs/2502.05512'><img src='https://img.shields.io/badge/ArXiv-2502.05512-red'></a>
 </p>
     ''')
-    with gr.Tab("音频生成"):
+    with gr.Tab("多音色音频生成"):
         with gr.Row():
             os.makedirs("prompts",exist_ok=True)
-            prompt_audio = gr.Audio(label="参考音频",key="prompt_audio",
-                                    sources=["upload","microphone"],type="filepath")
-            prompt_list = os.listdir("prompts")
-            default = ''
-            if prompt_list:
-                default = prompt_list[0]
-            with gr.Column():
-                input_text_single = gr.TextArea(label="文本",key="input_text_single", placeholder="请输入目标文本", info="当前模型版本{}".format(tts.model_version or "1.0"))
+            with gr.Column(scale=1):
+                gr.Markdown("**参考音频设置**")
+                prompt_audio_a = gr.Audio(label="角色A参考音频",key="prompt_audio_a",
+                                        sources=["upload","microphone"],type="filepath")
+                prompt_audio_b = gr.Audio(label="角色B参考音频",key="prompt_audio_b",
+                                        sources=["upload","microphone"],type="filepath")
+                prompt_audio_c = gr.Audio(label="角色C参考音频",key="prompt_audio_c",
+                                        sources=["upload","microphone"],type="filepath")
+                prompt_audio_d = gr.Audio(label="角色D参考音频",key="prompt_audio_d",
+                                        sources=["upload","microphone"],type="filepath")
+            
+            with gr.Column(scale=2):
+                input_text_single = gr.TextArea(label="文本",key="input_text_single", 
+                                              placeholder="请输入目标文本，使用(A)、(B)等标识不同角色，例如：\n(A)：你好，我是小明\n(B)：你好，我是小红\n(A)：很高兴认识你", 
+                                              info="当前模型版本{}".format(tts.model_version or "1.0"))
                 infer_mode = gr.Radio(choices=["普通推理", "批次推理"], label="推理模式",info="批次推理：更适合长句，性能翻倍",value="普通推理")        
                 gen_button = gr.Button("生成语音", key="gen_button",interactive=True)
             output_audio = gr.Audio(label="生成结果", visible=True,key="output_audio")
+        
         with gr.Accordion("高级生成参数设置", open=False):
             with gr.Row():
                 with gr.Column(scale=1):
@@ -133,9 +203,6 @@ with gr.Blocks(title="IndexTTS Demo") as demo:
                         repetition_penalty = gr.Number(label="repetition_penalty", precision=None, value=10.0, minimum=0.1, maximum=20.0, step=0.1)
                         length_penalty = gr.Number(label="length_penalty", precision=None, value=0.0, minimum=-2.0, maximum=2.0, step=0.1)
                     max_mel_tokens = gr.Slider(label="max_mel_tokens", value=600, minimum=50, maximum=tts.cfg.gpt.max_mel_tokens, step=10, info="生成Token最大数量，过小导致音频被截断", key="max_mel_tokens")
-                    # with gr.Row():
-                    #     typical_sampling = gr.Checkbox(label="typical_sampling", value=False, info="不建议使用")
-                    #     typical_mass = gr.Slider(label="typical_mass", value=0.9, minimum=0.0, maximum=1.0, step=0.1)
                 with gr.Column(scale=2):
                     gr.Markdown("**分句设置** _参数会影响音频质量和生成速度_")
                     with gr.Row():
@@ -156,34 +223,13 @@ with gr.Blocks(title="IndexTTS Demo") as demo:
             advanced_params = [
                 do_sample, top_p, top_k, temperature,
                 length_penalty, num_beams, repetition_penalty, max_mel_tokens,
-                # typical_sampling, typical_mass,
             ]
         
         if len(example_cases) > 0:
             gr.Examples(
                 examples=example_cases,
-                inputs=[prompt_audio, input_text_single, infer_mode],
+                inputs=[prompt_audio_a, input_text_single, infer_mode],
             )
-
-    def on_input_text_change(text, max_tokens_per_sentence):
-        if text and len(text) > 0:
-            text_tokens_list = tts.tokenizer.tokenize(text)
-
-            sentences = tts.tokenizer.split_sentences(text_tokens_list, max_tokens_per_sentence=int(max_tokens_per_sentence))
-            data = []
-            for i, s in enumerate(sentences):
-                sentence_str = ''.join(s)
-                tokens_count = len(s)
-                data.append([i, sentence_str, tokens_count])
-            
-            return {
-                sentences_preview: gr.update(value=data, visible=True, type="array"),
-            }
-        else:
-            df = pd.DataFrame([], columns=["序号", "分句内容", "Token数"])
-            return {
-                sentences_preview: gr.update(value=df)
-            }
 
     input_text_single.change(
         on_input_text_change,
@@ -195,12 +241,16 @@ with gr.Blocks(title="IndexTTS Demo") as demo:
         inputs=[input_text_single, max_text_tokens_per_sentence],
         outputs=[sentences_preview]
     )
-    prompt_audio.upload(update_prompt_audio,
-                         inputs=[],
-                         outputs=[gen_button])
+    
+    # 监听所有音频上传事件
+    for audio_component in [prompt_audio_a, prompt_audio_b, prompt_audio_c, prompt_audio_d]:
+        audio_component.upload(update_prompt_audio,
+                             inputs=[],
+                             outputs=[gen_button])
 
     gen_button.click(gen_single,
-                     inputs=[prompt_audio, input_text_single, infer_mode,
+                     inputs=[prompt_audio_a, prompt_audio_b, prompt_audio_c, prompt_audio_d, 
+                             input_text_single, infer_mode,
                              max_text_tokens_per_sentence, sentences_bucket_max_size,
                              *advanced_params,
                      ],

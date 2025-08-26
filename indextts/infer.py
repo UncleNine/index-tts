@@ -659,6 +659,360 @@ class IndexTTS:
             wav_data = wav_data.numpy().T
             return (sampling_rate, wav_data)
 
+    def load_audio_conditioning(self, audio_path):
+        """加载音频并生成条件mel特征"""
+        if audio_path is None:
+            return None
+            
+        audio, sr = torchaudio.load(audio_path)
+        audio = torch.mean(audio, dim=0, keepdim=True)
+        if audio.shape[0] > 1:
+            audio = audio[0].unsqueeze(0)
+        audio = torchaudio.transforms.Resample(sr, 24000)(audio)
+        cond_mel = MelSpectrogramFeatures()(audio).to(self.device)
+        return cond_mel
+
+    def infer_multi_speaker(self, speaker_segments, speaker_audio_map, output_path, verbose=False, max_text_tokens_per_sentence=120, **generation_kwargs):
+        """多音色推理 - 普通推理模式"""
+        print(">> start multi-speaker inference...")
+        self._set_gr_progress(0, "start multi-speaker inference...")
+        if verbose:
+            print(f"speaker segments: {speaker_segments}")
+        start_time = time.perf_counter()
+
+        # 为每个角色加载音频条件
+        speaker_conditions = {}
+        for speaker, audio_path in speaker_audio_map.items():
+            if audio_path is not None:
+                cond_mel = self.load_audio_conditioning(audio_path)
+                if cond_mel is not None:
+                    speaker_conditions[speaker] = cond_mel
+                    if verbose:
+                        print(f"Loaded conditioning for speaker {speaker}: {cond_mel.shape}")
+
+        if not speaker_conditions:
+            print(">> No valid audio conditions found")
+            return None
+
+        # 处理每个角色的文本片段
+        all_wavs = []
+        sampling_rate = 24000
+        
+        for i, (speaker, text) in enumerate(speaker_segments):
+            if speaker not in speaker_conditions:
+                print(f">> Warning: No audio condition for speaker {speaker}, skipping...")
+                continue
+                
+            if verbose:
+                print(f"Processing speaker {speaker}: {text}")
+            
+            self._set_gr_progress(0.1 + 0.8 * i / len(speaker_segments), f"processing speaker {speaker}...")
+            
+            # 使用对应角色的音频条件
+            auto_conditioning = speaker_conditions[speaker]
+            cond_mel_frame = auto_conditioning.shape[-1]
+            
+            # 文本处理
+            text_tokens_list = self.tokenizer.tokenize(text)
+            sentences = self.tokenizer.split_sentences(text_tokens_list, max_text_tokens_per_sentence)
+            
+            if verbose:
+                print(f"Speaker {speaker} - text token count: {len(text_tokens_list)}")
+                print(f"Speaker {speaker} - sentences count: {len(sentences)}")
+            
+            # 生成参数
+            do_sample = generation_kwargs.pop("do_sample", True)
+            top_p = generation_kwargs.pop("top_p", 0.8)
+            top_k = generation_kwargs.pop("top_k", 30)
+            temperature = generation_kwargs.pop("temperature", 1.0)
+            autoregressive_batch_size = 1
+            length_penalty = generation_kwargs.pop("length_penalty", 0.0)
+            num_beams = generation_kwargs.pop("num_beams", 3)
+            repetition_penalty = generation_kwargs.pop("repetition_penalty", 10.0)
+            max_mel_tokens = generation_kwargs.pop("max_mel_tokens", 600)
+            
+            speaker_wavs = []
+            gpt_gen_time = 0
+            gpt_forward_time = 0
+            bigvgan_time = 0
+            progress = 0
+            has_warned = False
+            
+            for sent in sentences:
+                text_tokens = self.tokenizer.convert_tokens_to_ids(sent)
+                text_tokens = torch.tensor(text_tokens, dtype=torch.int32, device=self.device).unsqueeze(0)
+                
+                progress += 1
+                self._set_gr_progress(0.1 + 0.8 * (i + progress/len(sentences)) / len(speaker_segments), 
+                                    f"gpt inference for {speaker}... {progress}/{len(sentences)}")
+                
+                m_start_time = time.perf_counter()
+                with torch.no_grad():
+                    with torch.amp.autocast(text_tokens.device.type, enabled=self.dtype is not None, dtype=self.dtype):
+                        codes = self.gpt.inference_speech(auto_conditioning, text_tokens,
+                                                        cond_mel_lengths=torch.tensor([auto_conditioning.shape[-1]],
+                                                                                      device=text_tokens.device),
+                                                        do_sample=do_sample,
+                                                        top_p=top_p,
+                                                        top_k=top_k,
+                                                        temperature=temperature,
+                                                        num_return_sequences=autoregressive_batch_size,
+                                                        length_penalty=length_penalty,
+                                                        num_beams=num_beams,
+                                                        repetition_penalty=repetition_penalty,
+                                                        max_generate_length=max_mel_tokens,
+                                                        **generation_kwargs)
+                gpt_gen_time += time.perf_counter() - m_start_time
+                
+                if not has_warned and (codes[:, -1] != self.stop_mel_token).any():
+                    warnings.warn(
+                        f"WARN: generation stopped due to exceeding `max_mel_tokens` ({max_mel_tokens}). "
+                        f"Speaker: {speaker}, Input text tokens: {text_tokens.shape[1]}.",
+                        category=RuntimeWarning
+                    )
+                    has_warned = True
+
+                code_lens = torch.tensor([codes.shape[-1]], device=codes.device, dtype=codes.dtype)
+                
+                # remove ultra-long silence if exits
+                codes, code_lens = self.remove_long_silence(codes, silent_token=52, max_consecutive=30)
+                
+                self._set_gr_progress(0.1 + 0.8 * (i + progress/len(sentences)) / len(speaker_segments), 
+                                    f"gpt forward for {speaker}... {progress}/{len(sentences)}")
+                m_start_time = time.perf_counter()
+                
+                with torch.amp.autocast(text_tokens.device.type, enabled=self.dtype is not None, dtype=self.dtype):
+                    latent = \
+                        self.gpt(auto_conditioning, text_tokens,
+                                    torch.tensor([text_tokens.shape[-1]], device=text_tokens.device), codes,
+                                    code_lens*self.gpt.mel_length_compression,
+                                    cond_mel_lengths=torch.tensor([auto_conditioning.shape[-1]], device=text_tokens.device),
+                                    return_latent=True, clip_inputs=False)
+                    gpt_forward_time += time.perf_counter() - m_start_time
+
+                    m_start_time = time.perf_counter()
+                    wav, _ = self.bigvgan(latent, auto_conditioning.transpose(1, 2))
+                    bigvgan_time += time.perf_counter() - m_start_time
+                    wav = wav.squeeze(1)
+
+                wav = torch.clamp(32767 * wav, -32767.0, 32767.0)
+                speaker_wavs.append(wav.cpu())
+            
+            # 合并当前角色的所有音频片段
+            if speaker_wavs:
+                speaker_audio = torch.cat(speaker_wavs, dim=1)
+                all_wavs.append(speaker_audio)
+                
+                if verbose:
+                    print(f">> Speaker {speaker} - gpt_gen_time: {gpt_gen_time:.2f} seconds")
+                    print(f">> Speaker {speaker} - gpt_forward_time: {gpt_forward_time:.2f} seconds")
+                    print(f">> Speaker {speaker} - bigvgan_time: {bigvgan_time:.2f} seconds")
+        
+        if not all_wavs:
+            print(">> No audio generated")
+            return None
+            
+        # 合并所有角色的音频
+        self._set_gr_progress(0.9, "concatenating audio...")
+        final_wav = torch.cat(all_wavs, dim=1)
+        wav_length = final_wav.shape[-1] / sampling_rate
+        
+        end_time = time.perf_counter()
+        print(f">> Total multi-speaker inference time: {end_time - start_time:.2f} seconds")
+        print(f">> Generated audio length: {wav_length:.2f} seconds")
+        print(f">> RTF: {(end_time - start_time) / wav_length:.4f}")
+
+        # save audio
+        final_wav = final_wav.cpu()
+        if output_path:
+            if os.path.isfile(output_path):
+                os.remove(output_path)
+                print(">> remove old wav file:", output_path)
+            if os.path.dirname(output_path) != "":
+                os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            torchaudio.save(output_path, final_wav.type(torch.int16), sampling_rate)
+            print(">> wav file saved to:", output_path)
+            return output_path
+        else:
+            wav_data = final_wav.type(torch.int16)
+            wav_data = wav_data.numpy().T
+            return (sampling_rate, wav_data)
+
+    def infer_fast_multi_speaker(self, speaker_segments, speaker_audio_map, output_path, verbose=False, max_text_tokens_per_sentence=100, sentences_bucket_max_size=4, **generation_kwargs):
+        """多音色推理 - 快速推理模式"""
+        print(">> start fast multi-speaker inference...")
+        self._set_gr_progress(0, "start fast multi-speaker inference...")
+        if verbose:
+            print(f"speaker segments: {speaker_segments}")
+        start_time = time.perf_counter()
+
+        # 为每个角色加载音频条件
+        speaker_conditions = {}
+        for speaker, audio_path in speaker_audio_map.items():
+            if audio_path is not None:
+                cond_mel = self.load_audio_conditioning(audio_path)
+                if cond_mel is not None:
+                    speaker_conditions[speaker] = cond_mel
+                    if verbose:
+                        print(f"Loaded conditioning for speaker {speaker}: {cond_mel.shape}")
+
+        if not speaker_conditions:
+            print(">> No valid audio conditions found")
+            return None
+
+        # 处理每个角色的文本片段
+        all_wavs = []
+        sampling_rate = 24000
+        
+        for i, (speaker, text) in enumerate(speaker_segments):
+            if speaker not in speaker_conditions:
+                print(f">> Warning: No audio condition for speaker {speaker}, skipping...")
+                continue
+                
+            if verbose:
+                print(f"Processing speaker {speaker}: {text}")
+            
+            self._set_gr_progress(0.1 + 0.8 * i / len(speaker_segments), f"processing speaker {speaker}...")
+            
+            # 使用对应角色的音频条件
+            auto_conditioning = speaker_conditions[speaker]
+            cond_mel_frame = auto_conditioning.shape[-1]
+            cond_mel_lengths = torch.tensor([cond_mel_frame], device=self.device)
+            
+            # 文本处理
+            text_tokens_list = self.tokenizer.tokenize(text)
+            sentences = self.tokenizer.split_sentences(text_tokens_list, max_tokens_per_sentence=max_text_tokens_per_sentence)
+            
+            if verbose:
+                print(f"Speaker {speaker} - text token count: {len(text_tokens_list)}")
+                print(f"Speaker {speaker} - sentences count: {len(sentences)}")
+            
+            # 生成参数
+            do_sample = generation_kwargs.pop("do_sample", True)
+            top_p = generation_kwargs.pop("top_p", 0.8)
+            top_k = generation_kwargs.pop("top_k", 30)
+            temperature = generation_kwargs.pop("temperature", 1.0)
+            autoregressive_batch_size = 1
+            length_penalty = generation_kwargs.pop("length_penalty", 0.0)
+            num_beams = generation_kwargs.pop("num_beams", 3)
+            repetition_penalty = generation_kwargs.pop("repetition_penalty", 10.0)
+            max_mel_tokens = generation_kwargs.pop("max_mel_tokens", 600)
+            
+            # 分桶处理
+            bucket_max_size = sentences_bucket_max_size if self.device != "cpu" else 1
+            all_sentences = self.bucket_sentences(sentences, bucket_max_size=bucket_max_size)
+            bucket_count = len(all_sentences)
+            
+            if verbose:
+                print(f"Speaker {speaker} - sentences bucket_count: {bucket_count}")
+            
+            speaker_wavs = []
+            gpt_gen_time = 0
+            gpt_forward_time = 0
+            bigvgan_time = 0
+            
+            # 处理每个桶
+            for bucket_idx, bucket in enumerate(all_sentences):
+                if verbose:
+                    print(f"Speaker {speaker} - processing bucket {bucket_idx + 1}/{bucket_count}")
+                
+                self._set_gr_progress(0.1 + 0.8 * (i + bucket_idx/bucket_count) / len(speaker_segments), 
+                                    f"processing bucket {bucket_idx + 1}/{bucket_count} for {speaker}...")
+                
+                # 准备批次数据
+                all_text_tokens = []
+                for sent in bucket:
+                    text_tokens = self.tokenizer.convert_tokens_to_ids(sent)
+                    text_tokens = torch.tensor(text_tokens, dtype=torch.int32, device=self.device).unsqueeze(0)
+                    all_text_tokens.append(text_tokens)
+                
+                # 填充到相同长度
+                padded_tokens = self.pad_tokens_cat(all_text_tokens)
+                
+                m_start_time = time.perf_counter()
+                with torch.no_grad():
+                    with torch.amp.autocast(padded_tokens.device.type, enabled=self.dtype is not None, dtype=self.dtype):
+                        codes = self.gpt.inference_speech(auto_conditioning, padded_tokens,
+                                                        cond_mel_lengths=cond_mel_lengths,
+                                                        do_sample=do_sample,
+                                                        top_p=top_p,
+                                                        top_k=top_k,
+                                                        temperature=temperature,
+                                                        num_return_sequences=autoregressive_batch_size,
+                                                        length_penalty=length_penalty,
+                                                        num_beams=num_beams,
+                                                        repetition_penalty=repetition_penalty,
+                                                        max_generate_length=max_mel_tokens,
+                                                        **generation_kwargs)
+                gpt_gen_time += time.perf_counter() - m_start_time
+                
+                # 处理每个句子的代码
+                for j, sent in enumerate(bucket):
+                    if j < codes.shape[0]:
+                        sent_codes = codes[j:j+1]
+                        code_lens = torch.tensor([sent_codes.shape[-1]], device=sent_codes.device, dtype=sent_codes.dtype)
+                        
+                        # remove ultra-long silence if exits
+                        sent_codes, code_lens = self.remove_long_silence(sent_codes, silent_token=52, max_consecutive=30)
+                        
+                        m_start_time = time.perf_counter()
+                        with torch.amp.autocast(sent_codes.device.type, enabled=self.dtype is not None, dtype=self.dtype):
+                            latent = \
+                                self.gpt(auto_conditioning, all_text_tokens[j],
+                                            torch.tensor([all_text_tokens[j].shape[-1]], device=sent_codes.device), sent_codes,
+                                            code_lens*self.gpt.mel_length_compression,
+                                            cond_mel_lengths=cond_mel_lengths,
+                                            return_latent=True, clip_inputs=False)
+                            gpt_forward_time += time.perf_counter() - m_start_time
+
+                            m_start_time = time.perf_counter()
+                            wav, _ = self.bigvgan(latent, auto_conditioning.transpose(1, 2))
+                            bigvgan_time += time.perf_counter() - m_start_time
+                            wav = wav.squeeze(1)
+
+                        wav = torch.clamp(32767 * wav, -32767.0, 32767.0)
+                        speaker_wavs.append(wav.cpu())
+            
+            # 合并当前角色的所有音频片段
+            if speaker_wavs:
+                speaker_audio = torch.cat(speaker_wavs, dim=1)
+                all_wavs.append(speaker_audio)
+                
+                if verbose:
+                    print(f">> Speaker {speaker} - gpt_gen_time: {gpt_gen_time:.2f} seconds")
+                    print(f">> Speaker {speaker} - gpt_forward_time: {gpt_forward_time:.2f} seconds")
+                    print(f">> Speaker {speaker} - bigvgan_time: {bigvgan_time:.2f} seconds")
+        
+        if not all_wavs:
+            print(">> No audio generated")
+            return None
+            
+        # 合并所有角色的音频
+        self._set_gr_progress(0.9, "concatenating audio...")
+        final_wav = torch.cat(all_wavs, dim=1)
+        wav_length = final_wav.shape[-1] / sampling_rate
+        
+        end_time = time.perf_counter()
+        print(f">> Total fast multi-speaker inference time: {end_time - start_time:.2f} seconds")
+        print(f">> Generated audio length: {wav_length:.2f} seconds")
+        print(f">> RTF: {(end_time - start_time) / wav_length:.4f}")
+
+        # save audio
+        final_wav = final_wav.cpu()
+        if output_path:
+            if os.path.isfile(output_path):
+                os.remove(output_path)
+                print(">> remove old wav file:", output_path)
+            if os.path.dirname(output_path) != "":
+                os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            torchaudio.save(output_path, final_wav.type(torch.int16), sampling_rate)
+            print(">> wav file saved to:", output_path)
+            return output_path
+        else:
+            wav_data = final_wav.type(torch.int16)
+            wav_data = wav_data.numpy().T
+            return (sampling_rate, wav_data)
+
 
 if __name__ == "__main__":
     prompt_wav="test_data/input.wav"
